@@ -1,0 +1,384 @@
+/************************************************ Include Start ***********************************************/
+#include "main.h"
+#include "BSP_Init.h"
+#include "BSP_Spi.h"
+#include "APP_Spi.h"
+#include "msg.h"
+#include "rbuff.h"
+/************************************************ Variable Start ***********************************************/
+static SPI_HandleTypeDef hspi2;
+static SPI_HandleTypeDef hspi4;
+static uint32_t spi2_rx_word = 0;
+static uint32_t spi4_rx_word = 0;
+static uint32_t SPI2_RxISR_Count = 0;
+static uint32_t SPI4_RxISR_Count = 0;
+
+static uint32_t rx_spi_2_rx_cnt = 0;
+static uint32_t rx_spi_4_rx_cnt = 0;
+
+uint8_t rx_spi_2_rx_buf[256] = {0,};
+uint8_t rx_spi_4_rx_buf[256] = {0,};
+
+uint8_t spi_isr_cnt[SPI_CH_TOTAL] = {29, 29};
+//uint8_t spi_isr_cnt[SPI_CH_TOTAL] = {28, 28};
+uint32_t Spi_ExpireTime[SPI_CH_TOTAL] = {0,};
+/************************************************ Functions Start ***********************************************/
+//static uint8_t SPI_Rx_Enable(uint8_t spi_ch);
+static void SPI_CommExpire_Time(uint8_t spi_ch, uint32_t time_us100);
+/************************************************ BSP SPI Logic Start ***********************************************/
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : SPI2_RX_ISR
+|  BRIEF      : SPI2 Interrupt Sevice Routine
+|  PARAMETERS : None
+|  RETURNS    : None
++----------------------------------------------------------------------------*/
+static void SPI2_RX_ISR(SPI_HandleTypeDef *hspi)
+{
+	SPI2_RxISR_Count++;	
+	/* SPI 완료 만기 Time Setting */
+	SPI_CommExpire_Time(SPI_CH2, 3U);
+	spi2_rx_word = *((__IO uint32_t *)&SPI2->RXDR);
+
+	if(rx_spi_2_rx_cnt < spi_data_size[SPI_CH2])
+	{
+		*((uint32_t *)&rx_spi_2_rx_buf[rx_spi_2_rx_cnt]) = spi2_rx_word;
+	}
+	rx_spi_2_rx_cnt += 4;
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : SPI4_RX_ISR
+|  BRIEF      : SPI4 Interrupt Sevice Routine
+|  PARAMETERS : None
+|  RETURNS    : None
++----------------------------------------------------------------------------*/
+static void SPI4_RX_ISR(SPI_HandleTypeDef *hspi)
+{
+	SPI4_RxISR_Count++;	
+	SPI_CommExpire_Time(SPI_CH4, 5U);
+	spi4_rx_word = *((__IO uint32_t *)&SPI4->RXDR);
+		
+	if(rx_spi_4_rx_cnt < spi_data_size[SPI_CH4])
+	{
+		*((uint32_t *)&rx_spi_4_rx_buf[rx_spi_4_rx_cnt]) = spi4_rx_word;
+	}
+	rx_spi_4_rx_cnt += 4;
+
+	#if 0
+	if((SPI4_RxISR_Count %= spi_isr_cnt[SPI_CH4]) == 0)
+	{
+		osEventFlagsSet(spi_evtHandle, SPI_CH4_EVT);
+		SPI_Rx_Enable(SPI_CH4);
+	}
+	#endif
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : SPI_CommExpire_Time
+|  BRIEF      : SPI Comm Expire Time Setting
+|  PARAMETERS : spi_ch, time_us100
+|  RETURNS    : None
++----------------------------------------------------------------------------*/
+void SPI_CommExpire_Time(uint8_t spi_ch, uint32_t time_us100)
+{
+	Spi_ExpireTime[spi_ch] = time_us100;
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : SPI_CommExpire_check
+|  BRIEF      : SPI Comm Expire Time Check
+|  PARAMETERS : None
+|  RETURNS    : None
+|  Notes      :
++----------------------------------------------------------------------------*/
+void SPI_CommExpire_Check(void)
+{
+	uint8_t idx = 0U;
+
+	for(idx = 0U; idx < SPI_CH_TOTAL; idx++)
+	{
+		if(Spi_ExpireTime[idx] != 0U)
+		{		
+			Spi_ExpireTime[idx]--;
+			
+			if(Spi_ExpireTime[idx] == 0U)
+			{
+				/* SPI2 RX */
+				if(idx == SPI_CH2)
+				{
+					if((SPI2_RxISR_Count %= spi_isr_cnt[SPI_CH2]) == 0)
+					{					
+						SPI_Rx_Enable(SPI_CH2);
+						rx_spi_2_rx_cnt = 0;
+						osEventFlagsSet(spi_evtHandle, SPI_CH2_EVT);
+					}
+
+				}
+				/* SPI4 RX */
+				if(idx == SPI_CH4)
+				{
+					if((SPI4_RxISR_Count %= spi_isr_cnt[SPI_CH4]) == 0)
+					{
+						osEventFlagsSet(spi_evtHandle, SPI_CH4_EVT);
+//						SPI_Rx_Enable(SPI_CH4);
+					}
+				}
+			}
+		}
+	}
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : SPI_Rx_Enable
+|  BRIEF      : SPI Com Enable Function
+|  PARAMETERS : None
+|  RETURNS    : None
++----------------------------------------------------------------------------*/
+uint8_t SPI_Rx_Enable(uint8_t spi_ch)
+{
+	SPI_HandleTypeDef *hspi;
+	
+	if(spi_ch == SPI_CH2)
+	{
+		hspi = &hspi2;		
+		rx_spi_2_rx_cnt = 0;		
+		memset(rx_spi_2_rx_buf, 0U, 256U);
+	}
+	else if(spi_ch == SPI_CH4)
+	{
+		hspi = &hspi4;		
+		rx_spi_4_rx_cnt = 0;		
+		memset(rx_spi_4_rx_buf, 0U, 256U);
+	}
+
+	__HAL_LOCK(hspi);
+	
+	hspi->State       = HAL_SPI_STATE_BUSY_RX;
+	hspi->ErrorCode   = HAL_SPI_ERROR_NONE;
+	
+	__HAL_SPI_DISABLE(hspi);
+	__HAL_SPI_ENABLE(hspi);
+
+	__HAL_SPI_ENABLE_IT(hspi, SPI_IT_RXP);
+
+	__HAL_UNLOCK(hspi);
+		
+	return HAL_OK;
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : BSP_SPI1_Init
+|  BRIEF      : SPI CH1 Init Function
+|  PARAMETERS : None
+|  RETURNS    : None
+|  NOTES	  : SPI CH1(Master) -> Spare
++----------------------------------------------------------------------------*/
+void BSP_SPI1_Init(void)
+{
+
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : BSP_SPI2_Init
+|  BRIEF      : SPI CH2 Init Function
+|  PARAMETERS : None
+|  RETURNS    : None
+|  NOTES	  : SPI CH2(Slave) -> TPM to COM#1
++----------------------------------------------------------------------------*/
+void BSP_SPI2_Init(void)
+{
+	RCC_PeriphCLKInitTypeDef RCC_PeriphCLKInitStruct = { 0, };
+	
+	RCC_PeriphCLKInitStruct.PeriphClockSelection = RCC_PERIPHCLK_SPI2;
+	RCC_PeriphCLKInitStruct.Spi123ClockSelection = RCC_SPI123CLKSOURCE_PLL3;
+	CLK_pll2(&RCC_PeriphCLKInitStruct.PLL2);
+	CLK_pll3(&RCC_PeriphCLKInitStruct.PLL3);
+	HAL_RCCEx_PeriphCLKConfig(&RCC_PeriphCLKInitStruct);
+	
+	hspi2.Instance               = SPI2;
+	//hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_4;	// 40
+//	hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_8;		// 160MHz / 8 = 20
+	hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_16;	// SPI Speed -> 10MBPS
+	//hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_32;	// 5
+	//hspi2.Init.Direction         = SPI_DIRECTION_2LINES;
+	hspi2.Init.Direction         = SPI_DIRECTION_2LINES_RXONLY;
+	hspi2.Init.CLKPhase          = SPI_PHASE_1EDGE;	// 0
+	//hspi2.Init.CLKPhase          = SPI_PHASE_2EDGE;	// 1
+	hspi2.Init.CLKPolarity       = SPI_POLARITY_LOW;	// 0
+	//hspi2.Init.CLKPolarity       = SPI_POLARITY_HIGH;	// 1
+	hspi2.Init.DataSize          = SPI_DATASIZE_8BIT;
+	hspi2.Init.FirstBit          = SPI_FIRSTBIT_MSB;
+	hspi2.Init.TIMode            = SPI_TIMODE_DISABLE;
+	hspi2.Init.CRCCalculation    = SPI_CRCCALCULATION_DISABLE;
+	hspi2.Init.CRCPolynomial     = 7;
+	hspi2.Init.CRCLength         = SPI_CRC_LENGTH_8BIT;
+	//hspi2.Init.NSS               = SPI_NSS_SOFT;
+	hspi2.Init.NSS               = SPI_NSS_HARD_INPUT;
+//	hspi2.Init.FifoThreshold     = SPI_FIFO_THRESHOLD_01DATA;
+	hspi2.Init.FifoThreshold     = SPI_FIFO_THRESHOLD_04DATA;
+	hspi2.Init.NSSPMode          = SPI_NSS_PULSE_DISABLE;
+	hspi2.Init.MasterKeepIOState = SPI_MASTER_KEEP_IO_STATE_ENABLE;
+	hspi2.Init.Mode              = SPI_MODE_SLAVE;
+	
+	if(HAL_SPI_DeInit(&hspi2) != HAL_OK)
+	{
+		while(1);
+	}
+	if(HAL_SPI_Init(&hspi2) != HAL_OK)
+	{
+		while(1);
+	}
+	
+	hspi2.State       = HAL_SPI_STATE_READY;
+	hspi2.ErrorCode   = HAL_SPI_ERROR_NONE;
+	hspi2.pRxBuffPtr  = (uint8_t *)NULL;
+	hspi2.RxXferSize  = (uint16_t)0UL;
+	hspi2.RxXferCount = (uint16_t)0UL;
+	hspi2.RxISR       = SPI2_RX_ISR;
+	hspi2.pTxBuffPtr  = (uint8_t *)NULL;
+	hspi2.TxXferSize  = (uint16_t)0UL;
+	hspi2.TxXferCount = (uint16_t)0UL;
+	hspi2.TxISR       = NULL;
+	
+	HAL_NVIC_SetPriority(SPI2_IRQn, 1, 0);
+	HAL_NVIC_EnableIRQ(SPI2_IRQn);	
+	SPI_Rx_Enable(SPI_CH2);
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : BSP_SPI4_Init
+|  BRIEF      : SPI CH1 Init Function
+|  PARAMETERS : None
+|  RETURNS    : None
+|  NOTES	  : SPI CH4(Slave) -> TPM to COM#2
++----------------------------------------------------------------------------*/
+void BSP_SPI4_Init(void)
+{
+	RCC_PeriphCLKInitTypeDef RCC_PeriphCLKInitStruct = { 0, };
+	
+	RCC_PeriphCLKInitStruct.PeriphClockSelection = RCC_PERIPHCLK_SPI4;
+	RCC_PeriphCLKInitStruct.Spi45ClockSelection = RCC_SPI45CLKSOURCE_PLL2;
+	CLK_pll2(&RCC_PeriphCLKInitStruct.PLL2);
+	CLK_pll3(&RCC_PeriphCLKInitStruct.PLL3);
+	HAL_RCCEx_PeriphCLKConfig(&RCC_PeriphCLKInitStruct);
+	
+	hspi4.Instance               = SPI4;
+//	hspi4.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_4;	 // 40
+//	hspi4.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_8;  //SPI Speed -> 20MBPS
+	
+	hspi4.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_16; //SPI Speed -> 10MBPS
+		
+	//hspi4.Init.Direction         = SPI_DIRECTION_2LINES;
+	//hspi4.Init.Direction         = SPI_DIRECTION_2LINES_TXONLY;
+	hspi4.Init.Direction         = SPI_DIRECTION_2LINES_RXONLY;
+	hspi4.Init.CLKPhase          = SPI_PHASE_1EDGE;	// 0
+	//hspi4.Init.CLKPhase          = SPI_PHASE_2EDGE;	// 1
+	hspi4.Init.CLKPolarity       = SPI_POLARITY_LOW;	// 0
+	//hspi4.Init.CLKPolarity       = SPI_POLARITY_HIGH;	// 1
+	hspi4.Init.DataSize          = SPI_DATASIZE_8BIT;
+	hspi4.Init.FirstBit          = SPI_FIRSTBIT_MSB;
+	hspi4.Init.TIMode            = SPI_TIMODE_DISABLE;
+	hspi4.Init.CRCCalculation    = SPI_CRCCALCULATION_DISABLE;
+	hspi4.Init.CRCPolynomial     = 7;
+	hspi4.Init.CRCLength         = SPI_CRC_LENGTH_8BIT;
+	//hspi4.Init.NSS               = SPI_NSS_SOFT;
+	hspi4.Init.NSS               = SPI_NSS_HARD_INPUT;
+	//hspi4.Init.FifoThreshold     = SPI_FIFO_THRESHOLD_01DATA;
+	hspi4.Init.FifoThreshold     = SPI_FIFO_THRESHOLD_04DATA;
+	hspi4.Init.NSSPMode          = SPI_NSS_PULSE_DISABLE;
+	hspi4.Init.MasterKeepIOState = SPI_MASTER_KEEP_IO_STATE_ENABLE;
+	//hspi4.Init.Mode              = SPI_MODE_MASTER;
+	hspi4.Init.Mode              = SPI_MODE_SLAVE;
+	
+	if(HAL_SPI_DeInit(&hspi4) != HAL_OK)
+	{
+		while(1);
+	}
+	if(HAL_SPI_Init(&hspi4) != HAL_OK)
+	{
+		while(1);
+	}
+	
+	hspi4.State       = HAL_SPI_STATE_READY;
+	hspi4.ErrorCode   = HAL_SPI_ERROR_NONE;
+	hspi4.pRxBuffPtr  = (uint8_t *)NULL;
+	hspi4.RxXferSize  = (uint16_t)0UL;
+	hspi4.RxXferCount = (uint16_t)0UL;
+	hspi4.RxISR       = SPI4_RX_ISR;
+	hspi4.pTxBuffPtr  = (uint8_t *)NULL;
+	hspi4.TxXferSize  = (uint16_t)0UL;
+	hspi4.TxXferCount = (uint16_t)0UL;
+	hspi4.TxISR       = NULL;
+	
+	HAL_NVIC_SetPriority(SPI4_IRQn, 1, 0);
+	HAL_NVIC_EnableIRQ(SPI4_IRQn);	
+	SPI_Rx_Enable(SPI_CH4);
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : HAL_SPI_MspInit
+|  BRIEF      : SPI Msp Init Function
+|  PARAMETERS : None
+|  RETURNS    : None
++----------------------------------------------------------------------------*/
+void HAL_SPI_MspInit(SPI_HandleTypeDef *hspi)
+{
+	GPIO_InitTypeDef GPIO_InitStruct;
+	__HAL_RCC_SPI2_CLK_ENABLE();	
+	__HAL_RCC_SPI4_CLK_ENABLE();
+	
+	/* SPI CH2 */
+	if (hspi->Instance == SPI2)
+	{
+		GPIO_InitStruct.Pin       = GPIO_PIN_12; // NSS
+		GPIO_InitStruct.Mode      = GPIO_MODE_AF_PP;
+		GPIO_InitStruct.Pull      = GPIO_PULLUP;
+		GPIO_InitStruct.Speed     = GPIO_SPEED_FREQ_VERY_HIGH;
+		GPIO_InitStruct.Alternate = GPIO_AF5_SPI2;
+		HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+		
+		GPIO_InitStruct.Pin       = GPIO_PIN_1 | GPIO_PIN_2; // MOSI, MISO
+		GPIO_InitStruct.Mode      = GPIO_MODE_AF_PP;
+		GPIO_InitStruct.Pull      = GPIO_NOPULL;
+		GPIO_InitStruct.Speed     = GPIO_SPEED_FREQ_VERY_HIGH;
+		GPIO_InitStruct.Alternate = GPIO_AF5_SPI2;
+		HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+		
+		GPIO_InitStruct.Pin       = GPIO_PIN_3; // SCK
+		GPIO_InitStruct.Mode      = GPIO_MODE_AF_PP;
+		GPIO_InitStruct.Pull      = GPIO_NOPULL;
+		GPIO_InitStruct.Speed     = GPIO_SPEED_FREQ_VERY_HIGH;
+		GPIO_InitStruct.Alternate = GPIO_AF5_SPI2;
+		HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);	
+	}	
+	/* SPI CH4 */
+	else if (hspi->Instance == SPI4)
+	{
+		GPIO_InitStruct.Pin       = GPIO_PIN_2 | GPIO_PIN_5 | GPIO_PIN_6; // SCK, MISO, MOSI
+		GPIO_InitStruct.Mode      = GPIO_MODE_AF_PP;
+		GPIO_InitStruct.Pull      = GPIO_NOPULL;
+		GPIO_InitStruct.Speed     = GPIO_SPEED_FREQ_VERY_HIGH;
+		GPIO_InitStruct.Alternate = GPIO_AF5_SPI4;
+		HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
+		
+		GPIO_InitStruct.Pin       = GPIO_PIN_4; // NSS
+		GPIO_InitStruct.Mode      = GPIO_MODE_AF_PP;
+		GPIO_InitStruct.Pull      = GPIO_PULLUP;
+		GPIO_InitStruct.Speed     = GPIO_SPEED_FREQ_VERY_HIGH;
+		GPIO_InitStruct.Alternate = GPIO_AF5_SPI4;
+		HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);	
+	}
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : SPI2_IRQHandler
+|  BRIEF      : SPI2 IRQ
+|  PARAMETERS : None
+|  RETURNS    : None
++----------------------------------------------------------------------------*/
+void SPI2_IRQHandler(void)
+{
+	HAL_SPI_IRQHandler(&hspi2);
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : SPI4_IRQHandler
+|  BRIEF      : SPI4 IRQ
+|  PARAMETERS : None
+|  RETURNS    : None
++----------------------------------------------------------------------------*/
+void SPI4_IRQHandler(void)
+{
+	HAL_SPI_IRQHandler(&hspi4);
+}
+

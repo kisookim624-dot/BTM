@@ -1,0 +1,623 @@
+/************************************************ Include Start ***********************************************/
+#include "main.h"
+#include "BSP_EMMC.h"
+#include "APP_EMMC.h"
+#include "StrLib.h"
+#include "UsrCmdlnp.h"
+#include "MemLib.h"
+#include "BSP_Spi.h"
+#include "APP_Spi.h"
+/************************************************ Variable Start ***********************************************/
+eMMCBLOCKINFO BlockInfoA;
+eMMCBLOCKINFO *pBlockInfoA = &BlockInfoA;
+
+eMMCBLOCKINFOEVT  BlockEvt_InfoA;
+eMMCBLOCKINFOEVT *pBlockEvt_InfoA = &BlockEvt_InfoA;
+
+uint8_t test_time[3] = {0,};
+
+/************************************************ Functions Start ***********************************************/
+static int Write_log(uint8_t* pubWriteData, uint32_t ulWriteCnt);
+static void ClearBlockInfo(void);
+static void EMMC_Write_Cmd_Test(void (*Printf)(const CHAR08 format[], ...), ATOZ szArg);
+static void EMMC_Read_Cmd_Test(void (*Printf)(const CHAR08 format[], ...), ATOZ szArg);
+static void EMMC_Erase_Cmd_Test(void (*Printf)(const CHAR08 format[], ...), ATOZ szArg);
+static void EMMC_Time_Cmd_Test(void (*Printf)(const CHAR08 format[], ...), ATOZ szArg);
+static int32_t Write_BlockInfo(uint16_t ucBlockYear, unsigned char ucBlockMonth,unsigned char ucBlockDay,
+								   uint32_t ucAddr, uint32_t ucCnt,unsigned int ulCurrentTotal, unsigned char index);
+static void Log_Block_Info_Time_Check(uint8_t ubBlockYear, uint8_t ubBlockMonth, uint8_t ubBlockDay);
+
+static signed char BlockInfoUpdate(void);
+static void Block_Info_Update_Read(void);
+
+/************************************************ APP Emmc Logic Start ***********************************************/
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : LOG_MANAGE_TASK
+|  BRIEF      : Log 관리 테스크
+|  PARAMETERS : *arg
+|  RETURNS    : None
++----------------------------------------------------------------------------*/
+void LOG_MANAGE_TASK(void *arg)
+{
+	osStatus_t evt;
+	uint8_t   emmc_buffer[512];
+	uint8_t	  write_size = 0;
+	
+	/* 로그 Block 정보 읽기 */
+	Block_Info_Update_Read();
+	
+	UNUSED(arg);
+	osDelay(RTX_DELAY(200U));
+
+	for(;;)
+	{
+		evt = osEventFlagsWait(log_evtHandle, TOTAL_LOG_EVT, osFlagsWaitAny, osWaitForever);
+		if(EVENT_CHECK(evt, TOTAL_LOG_EVT))
+		{
+			memset(&emmc_buffer, 0U, sizeof(emmc_buffer));
+			write_size = spi_data_size[SPI_CH2];
+			
+			/* SPI로 수신받은 버퍼 EMMC에 저장.. */
+			memcpy(&emmc_buffer[8], &rx_spi_2_rx_buf[0], write_size);
+			/* Write Log !! */
+			Write_log(emmc_buffer, write_size);
+		}
+	}
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : Write_log
+|  BRIEF      : EMMC Write Log Function
+|  PARAMETERS : *pubWriteData, ulWriteCnt
+|  RETURNS    : None
++----------------------------------------------------------------------------*/
+int Write_log(uint8_t* pubWriteData, uint32_t ulWriteCnt)
+{
+	int val;
+	int rtn;
+	int i;
+	int ret = 0;	
+	eMMCBLOCKINFO *		pBlockInfo = NULL;
+	eMMCBLOCKINFOEVT *	pBlockInfoEvt = NULL;
+	uint32_t		ulEndSector = 0U;
+	uint32_t		ulStartSector = 0U;
+	int32_t			lTmpSector = 0;
+	uint8_t		    ubBlockYear = 0U;
+	uint8_t      	ubBlockMonth = 0U;
+	uint8_t 		ubBlockDay = 0U;
+	uint8_t			block_no = 0U;
+
+	/* 블록 정보 읽어 오기 */
+	pBlockInfo = pBlockInfoA;
+	pBlockInfoEvt= pBlockEvt_InfoA;
+
+	/* Start/End Sector 지정 */
+	ulEndSector = (EMMC_BLOCK_END_ADDR - CACHE_SIZE);
+	ulStartSector = EMMC_BLOCK_START_ADDR;
+
+	PRINTF_LOG("Write Log: writeDataSize=%d\r\n", ulWriteCnt);
+	
+	/* 불러온 블럭 데이터가 NULL이 아닐경우 */
+	if((pBlockInfo != NULL) || (pBlockInfoEvt != NULL))
+	{
+		ubBlockYear  = test_time[0];
+		ubBlockMonth = test_time[1];
+		ubBlockDay   = test_time[2];
+		
+		/* 시간 정보 수신 실패 */
+		if(100 < ubBlockYear || 12 < ubBlockMonth || 31 < ubBlockDay)
+		{
+			PRINTF_ERROR("Date Error in SPI RX Data: date=%d.%d.%d\n", ubBlockYear, ubBlockMonth, ubBlockDay);
+		}
+		/* LOG Block Info Time Check */
+		Log_Block_Info_Time_Check(ubBlockYear, ubBlockMonth, ubBlockDay);
+		
+		/* Sector 증가 */
+		pBlockInfoEvt->ulCurrentSector++;
+		/* Setor가 End로 갈때 Start로 위치 이동 */
+		if(pBlockInfoEvt->ulCurrentSector >= ulEndSector)
+		{
+			pBlockInfoEvt->ulCurrentSector = ulStartSector;
+		}		
+		lTmpSector = (int32_t)pBlockInfoEvt->ulCurrentSector;
+		
+		/* EMMC Write */
+		rtn = Bsp_EMMC_Write(pubWriteData, (uint32_t)lTmpSector, 1U);
+		if(rtn == 0)
+		{
+			PRINTF_LOG("Log Sector -> %d\n",pBlockInfoEvt->ulCurrentSector);
+		}
+		else
+		{
+			PRINTF_ERROR("EMMC Write Fail..\n");
+			ret = -1;
+		}
+		
+		/* Debugging */
+		PRINTF_LOG("Log Sector -> %d\n",pBlockInfoEvt->ulCurrentSector);
+		HEXA_VIEW_LOG((uint8_t *)pubWriteData, ulWriteCnt, 8);
+	}
+	else
+	{
+		PRINTF_ERROR("Block Info Variable Pointer Error\r\n");
+		ret = -1;
+	}	
+
+	return ret;
+}
+
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : Erase_log
+|  BRIEF      : Erase Log Function
+|  PARAMETERS : ulStartSector, ulEndSector
+|  RETURNS    : Erase Result
++----------------------------------------------------------------------------*/
+int32_t Erase_log(uint32_t ulStartSector, uint32_t ulEndSector)
+{
+	int32_t rtn = RTN_ERROR;
+	
+	ClearBlockInfo();
+
+	if((ulStartSector > ulEndSector) || (ulEndSector >= EMMC_BLOCK_END_ADDR))
+	{
+		rtn = RTN_ERROR;
+		PRINTF_LOG("Erase Address Wrong 0x%08X ~ 0x%08X\n",ulStartSector, ulEndSector);
+	}
+	else
+	{
+		rtn = Bsp_EMMC_Erase(ulStartSector, ulEndSector);
+		
+		if(rtn == 0)
+		{
+			PRINTF_LOG("Erase OK : Address  0x%08X ~ 0x%08X\n",ulStartSector, ulEndSector);
+		}
+		else
+		{
+			PRINTF_LOG("Erase Fail : Address  0x%08X ~ 0x%08X\n",ulStartSector, ulEndSector);
+		}
+	}
+
+	return rtn;
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : Block_Info_Update_Read
+|  BRIEF      : Init Block Info Read
+|  PARAMETERS : None
+|  RETURNS    : None
++----------------------------------------------------------------------------*/ 
+void Block_Info_Update_Read(void)
+{
+	eMMCBLOCKINFO*      pBlockInfo = NULL;
+	eMMCBLOCKINFOEVT*	pBlockInfoEvt = NULL;
+	
+	uint8_t init_buf[512] = {0,};
+	int rtn;
+	uint8_t idx = 0;
+	uint16_t block_info_loc = 0U;
+	
+	pBlockInfo = pBlockInfoA;
+	pBlockInfoEvt= pBlockEvt_InfoA;
+
+	rtn = Bsp_EMMC_Read(init_buf,(uint32_t)0U, 1U);
+	
+	if(rtn == 0)
+	{
+		pBlockInfoEvt->ulCurrentSector = init_buf[509];
+		pBlockInfo->block_num = init_buf[510];
+		pBlockInfoEvt->uwCurrentSaveCnt = init_buf[511];
+		
+		HEXA_VIEW_LOG((uint8_t *)&init_buf[0], 512, 8);
+		//test init block
+		#if 1
+		uint32_t paddr = (uint32_t)pBlockInfo;
+		
+		memcpy(pBlockInfo, &init_buf, 512);
+
+		#else
+		for(idx = 0U; idx < MAX_BLOCK_NUM; idx++)
+		{
+			memcpy(&pBlockInfo->RecordBlock[block_info_loc], &init_buf[block_info_loc], sizeof(eMMC_Log_Table));
+			block_info_loc += EMMC_LOG_TABLE_SIZE;
+		}
+		#endif
+	}
+	
+	/* Debugging */
+	mprintf("[Block Init] Block Num -> %d\n", pBlockInfo->block_num);
+	mprintf("[Block Init]Year -> %d mon -> %d day -> %d\n",pBlockInfo->RecordBlock[pBlockInfo->block_num].table_year,
+											   			   pBlockInfo->RecordBlock[pBlockInfo->block_num].table_mon, 
+											   			   pBlockInfo->RecordBlock[pBlockInfo->block_num].table_day);
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : Log_Block_Info_Time_Check
+|  BRIEF      : Find block for writing new log
+|  PARAMETERS : None
+|  RETURNS    : 0 : sucess 1: error
++----------------------------------------------------------------------------*/ 
+void Log_Block_Info_Time_Check(uint8_t ubBlockYear, uint8_t ubBlockMonth, uint8_t ubBlockDay)
+{
+
+	eMMCBLOCKINFO*      pBlockInfo = NULL;
+	eMMCBLOCKINFOEVT*	pBlockInfoEvt = NULL;
+	uint32_t Ucaddr = 0;
+	uint32_t Uccnt  = 0;
+	
+	pBlockInfo = pBlockInfoA;
+	pBlockInfoEvt= pBlockEvt_InfoA;
+
+	/* 해당 Block 날짜가 일치할 경우 */
+	if((pBlockInfo->RecordBlock[pBlockInfo->block_num].table_year == ubBlockYear)  ||
+		(pBlockInfo->RecordBlock[pBlockInfo->block_num].table_mon == ubBlockMonth) ||
+		(pBlockInfo->RecordBlock[pBlockInfo->block_num].table_day == ubBlockDay))
+	{
+		/* Save Cnt 증가 */
+		pBlockInfoEvt->uwCurrentSaveCnt++;
+		if(pBlockInfoEvt->uwCurrentSaveCnt >= EMMC_BLOCK_MAX_CNT)
+		{
+			pBlockInfoEvt->uwCurrentSaveCnt = EMMC_BLOCK_MAX_CNT;
+		}
+		mprintf("Record Block Same Time\n");
+	}
+	/* 날짜가 다를 경우 */
+	else
+	{
+		Ucaddr = pBlockInfoEvt->uwCurrentSaveCnt + 1;
+		/* Save Count 초기화 */
+		pBlockInfoEvt->uwCurrentSaveCnt = 1;
+		/* Block 설정 */
+		if(pBlockInfo->block_num < MAX_BLOCK_NUM)
+		{
+			pBlockInfo->block_num++;
+		}
+		else
+		{
+			pBlockInfo->block_num = 0;
+		}
+		/* 시간 정보 업데이트 */
+		pBlockInfo->RecordBlock[pBlockInfo->block_num].table_year   = ubBlockYear;
+		pBlockInfo->RecordBlock[pBlockInfo->block_num].table_mon    = ubBlockMonth;
+		pBlockInfo->RecordBlock[pBlockInfo->block_num].table_day    = ubBlockDay;
+			
+		mprintf("Record Block diff Time\n");
+	}
+	
+	/* Count 업데이트 */
+	Uccnt = pBlockInfoEvt->uwCurrentSaveCnt;
+	
+	pBlockInfo->RecordBlock[pBlockInfo->block_num].table_addr   = Ucaddr;
+	pBlockInfo->RecordBlock[pBlockInfo->block_num].table_cnt    = Uccnt;
+	pBlockInfo->update_flag = (char)PARAMETER_CHANGE;
+
+	/* Block 정보 업데이트 */	
+	BlockInfoUpdate();
+
+	/* Debugging */
+	mprintf("[Block Info]Year -> %d mon -> %d day -> %d\n",pBlockInfo->RecordBlock[pBlockInfo->block_num].table_year,
+											   			   pBlockInfo->RecordBlock[pBlockInfo->block_num].table_mon, 
+											   			   pBlockInfo->RecordBlock[pBlockInfo->block_num].table_day);
+	mprintf("[Block Info]Addr -> %d Cnt -> %d\n", pBlockInfo->RecordBlock[pBlockInfo->block_num].table_addr,
+									  			  pBlockInfo->RecordBlock[pBlockInfo->block_num].table_cnt);
+	mprintf("[Block Info] Block Num -> %d\n", pBlockInfo->block_num);
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : ClearBlockInfo
+|  BRIEF      : Block Info Clear Function
+|  PARAMETERS : None
+|  RETURNS    : None
++----------------------------------------------------------------------------*/
+void ClearBlockInfo(void)
+{	
+	eMMCBLOCKINFOEVT*   pBlockInfoEvt = NULL;
+	eMMCBLOCKINFO*      pBlockInfo = NULL;
+	uint32_t ulStartSector = 0U;
+
+
+	pBlockInfoEvt = pBlockEvt_InfoA;
+	pBlockInfo = pBlockInfoA;
+	
+	ulStartSector = EMMC_BLOCK_START_ADDR;
+
+	if(pBlockInfoEvt != NULL)
+	{
+		pBlockInfoEvt->ulCurrentSector = ulStartSector;		
+		pBlockInfoEvt->uwCurrentSaveCnt = 0;
+	}
+
+	if(pBlockInfo != NULL)
+	{
+		pBlockInfo->block_num = 0;
+	}
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS	: Write_BlockInfo
+|  BRIEF		: 로그 블록 정보를 기록하는 함수
+|  PARAMETERS	: 로그 타입
+|  RETURNS		: None
++----------------------------------------------------------------------------*/
+int32_t Write_BlockInfo(uint16_t ucBlockYear, unsigned char ucBlockMonth,unsigned char ucBlockDay,
+							uint32_t ucAddr, uint32_t ucCnt,unsigned int ulCurrentTotal, unsigned char index)
+{
+	int32_t retVal = 0;
+	eMMCBLOCKINFO * pBlockInfo = NULL;
+
+	pBlockInfo = pBlockInfoA;
+
+	if(pBlockInfo != NULL) 
+	{
+		pBlockInfo->RecordBlock[index].table_year   = ucBlockYear;
+		pBlockInfo->RecordBlock[index].table_mon    = ucBlockMonth;
+		pBlockInfo->RecordBlock[index].table_day    = ucBlockDay;
+		
+		pBlockInfo->RecordBlock[index].table_addr   = ucAddr;
+		pBlockInfo->RecordBlock[index].table_cnt    = ucCnt;
+		
+		pBlockInfo->ulCurrentTotal = ulCurrentTotal;
+		pBlockInfo->update_flag = (char)PARAMETER_CHANGE;
+
+		/* Debugging */
+		PRINTF_LOG("--  Write Block Info  --\n");
+		PRINTF_LOG("[Block %d] Year -> %02d Mon -> %02d Day -> %02d\n", index, pBlockInfo->RecordBlock[index].table_year, 
+																	  	pBlockInfo->RecordBlock[index].table_mon, 
+																	  	pBlockInfo->RecordBlock[index].table_day);
+		/* Block Update */
+  		BlockInfoUpdate();
+	}
+	else
+	{
+		retVal = -1;
+	}
+	
+	return retVal;
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS	: BlockInfoUpdate
+|  BRIEF		: 로그 블록정보 업데이트
+|  PARAMETERS	: None
+|  RETURNS		: None
++----------------------------------------------------------------------------*/
+signed char BlockInfoUpdate(void)
+{
+	signed char ret = 0;	
+	uint32_t ulInfoSector = 0U;
+	eMMCBLOCKINFO * pBlockInfo = NULL;
+	eMMCBLOCKINFOEVT *	pBlockInfoEvt = NULL;
+	uint32_t stsize = sizeof(eMMCBLOCKINFO);
+	int32_t errorstate;
+	uint16_t idx = 0U;
+	uint16_t block_info_loc = 0U;
+	uint8_t block_info_data[512] = {0,};
+
+	pBlockInfo = pBlockInfoA;	
+	pBlockInfoEvt= pBlockEvt_InfoA;
+	ulInfoSector = EMMC_BLOCK_INFO_ADDR;
+
+	if(pBlockInfo != NULL)
+	{
+		/* Block Info Save */
+		if(pBlockInfo->update_flag == (char)PARAMETER_CHANGE)
+		{
+			if(ret == 0)
+			{
+				pBlockInfo->update_flag  = (char)PARAMETER_NO_CHANGE;
+				
+				for(idx = 0U; idx < MAX_BLOCK_NUM; idx++)
+				{
+					memcpy(&block_info_data[block_info_loc], &pBlockInfo->RecordBlock[idx], sizeof(eMMC_Log_Table));
+					block_info_loc += EMMC_LOG_TABLE_SIZE;
+				}
+				
+				errorstate = -1;
+				block_info_data[509] = pBlockInfoEvt->ulCurrentSector;
+				block_info_data[510] = pBlockInfo->block_num;
+				block_info_data[511] = pBlockInfoEvt->uwCurrentSaveCnt;
+				
+				/* BSP EMMC Write */
+				HEXA_VIEW_LOG((uint8_t *)&block_info_data[0], 512, 8);
+				
+				errorstate = Bsp_EMMC_Write((uint8_t *)&block_info_data[0], ulInfoSector, 1U);
+
+				if(errorstate != 0)
+				{
+					PRINTF_LOG("Info Write Fail\n");
+				}
+			}
+		}
+	}
+	return ret;
+}
+
+/************************************************ APP Emmc CMD Logic Start ***********************************************/
+/*---------------------------------------------------------------------------
+|  FUNCTIONS     : UsrCmd_EMMC
+|  BRIEF         : eMMC 시험
+|  PARAMETERS    : none
+|  RETURNS       : none
++----------------------------------------------------------------------------*/
+void UsrCmd_EMMC(void (*Printf)(const CHAR08 format[], ...), ATOZ szArg)
+{
+	IDX32	idx = 0U;
+	CHAR08	*szOptn, *szNext;
+	PRIVATE typeCMD 	CMD_EMMC[] =
+	{
+		{"WRITE",		&EMMC_Write_Cmd_Test},
+		{"READ",		&EMMC_Read_Cmd_Test},
+		{"ERASE",	    &EMMC_Erase_Cmd_Test},		
+		{"TIME",	    &EMMC_Time_Cmd_Test},
+	};
+	
+	PRIVATE NBR32		NbrOfCmd = (sizeof(CMD_EMMC) / sizeof(CMD_EMMC[0]));
+
+	szOptn = String_Assort_Word(szArg, &szNext);
+	if (*szOptn != '\0')
+	{
+		/* step2. 일치하는 옵션 문자열을 찾아 관련 디버그 함수를 수행하고 종료 */
+		for (idx = 0U; idx < NbrOfCmd; idx++)
+		{
+			if (String_Cmpr_CaseInsens(&CMD_EMMC[idx].szCmd[0], szOptn) == (INTG32)SAME)
+			{
+				CMD_EMMC[idx].pFuncCmd(Printf, szNext);
+				break;
+			}
+		}
+
+		/* step3. 일치하는 옵션 문자열이 없다면
+					도움말을 보여주고 종료 */
+		if (idx == NbrOfCmd)
+		{
+			Printf("EMMC Cmd Input Please !!\n");
+		}
+	}
+	else
+	{
+		//
+	}
+
+	return;
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS     : UsrCmd_WriteEMMCFun
+|  BRIEF         : eMMC 시험
+|  PARAMETERS    : none
+|  RETURNS       : none
++----------------------------------------------------------------------------*/
+void EMMC_Write_Cmd_Test(void (*Printf)(const CHAR08 format[], ...), ATOZ szArg)
+{
+	char str_test_buf[1024 * 3];
+	int val;
+	int rtn;
+	
+	int i;
+	uint8_t my_buffer[512];
+	
+	for(i=0;i<512;i++)
+	{
+		my_buffer[i] = (uint8_t)((i +1) % 256);
+	}
+	
+	val = String_Cnvt_AscToInteger(szArg);
+	rtn = Bsp_EMMC_Write(my_buffer, (uint32_t)val, 1U);
+	
+	if(rtn == 0)
+	{
+		HEXA_VIEW_LOG((uint8_t *)my_buffer, 512, 8);
+	}
+	else
+	{
+		mprintf("Bsp_EMMC_Write error\n");
+	}
+
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS     : UsrCmd_ReadEMMCFun
+|  BRIEF         : eMMC 시험
+|  PARAMETERS    : none
+|  RETURNS       : none
++----------------------------------------------------------------------------*/
+void EMMC_Read_Cmd_Test(void (*Printf)(const CHAR08 format[], ...), ATOZ szArg)
+{
+	int val;
+	int rtn;
+	
+	int i;
+	uint8_t my_buffer[512];
+	
+	val = String_Cnvt_AscToInteger(szArg);
+	rtn = Bsp_EMMC_Read(my_buffer,(uint32_t)val, 1U);
+	if(rtn == 0)
+	{		
+		mprintf("\n");
+		mprintf("Cnt : %u\n", my_buffer[0]);
+		mprintf("Sector : %u\n", my_buffer[4]);
+		
+		HEXA_View_new((uint8_t *)"[LOG Read Data]", my_buffer, 512, 8);
+	}
+	else
+	{
+		mprintf("Bsp_EMMC_Read error\n");
+	}
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS     : EMMC_Erase_Cmd_Test
+|  BRIEF         : eMMC 시험
+|  PARAMETERS    : none
+|  RETURNS       : none
++----------------------------------------------------------------------------*/
+void EMMC_Erase_Cmd_Test(void (*Printf)(const CHAR08 format[], ...), ATOZ szArg)
+{
+	Erase_log(EMMC_BLOCK_INFO_ADDR, (EMMC_BLOCK_END_ADDR - 1U));
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS     : EMMC_Time_Cmd_Test
+|  BRIEF         : eMMC 시험
+|  PARAMETERS    : none
+|  RETURNS       : none
++----------------------------------------------------------------------------*/
+void EMMC_Time_Cmd_Test(void (*Printf)(const CHAR08 format[], ...), ATOZ szArg)
+{
+#if 1
+		ATOZ			szyear, szmon, szday, szNext;
+		uint8_t		    year, mon, day;
+		
+		szyear = String_Assort_Word(&szArg[0], &szNext);
+		test_time[0] = (uint8_t)String_Cnvt_AscToInteger(szyear);
+
+		szmon = String_Assort_Word(szNext, &szNext);
+		test_time[1] = (uint8_t)String_Cnvt_AscToInteger(szmon);
+
+		szday = String_Assort_Word(szNext, &szNext);
+		test_time[2] = (uint8_t)String_Cnvt_AscToInteger(szday);
+
+#else
+		ATOZ			szblock, szaddr, szcnt, szyear, szmon, szday, szNext;
+		uint8_t		    year;
+		uint8_t 		block_no, mon, day;
+		uint32_t		addr, cnt;
+
+		/* Block Command */
+		szblock = String_Assort_Word(&szArg[0], &szNext);
+		block_no = (uint8_t)String_Cnvt_AscToInteger(szblock);
+		if((block_no > 30U) || (block_no == 0U))
+		{
+			Printf("Block number wrong %d(1~30)\r\n", block_no);
+			return;
+		}
+		/* szaddr Command */
+		szaddr = String_Assort_Word(szNext, &szNext);
+		addr = (uint32_t)String_Cnvt_AscToInteger(szaddr);
+
+		/* Block Command */
+		szcnt = String_Assort_Word(szNext, &szNext);
+		cnt = (uint32_t)String_Cnvt_AscToInteger(szcnt);
+	
+		/* Year Command */
+		szyear = String_Assort_Word(szNext, &szNext);
+		year = (uint8_t)String_Cnvt_AscToInteger(szyear);
+		if((year > 100U) || (year < 0U))
+		{
+			Printf("Date Year wrong %d(2000~2200)\r\n", year);
+			return;
+		}
+		
+		/* Mon Command */
+		szmon = String_Assort_Word(szNext, &szNext);
+		mon = (uint8_t)String_Cnvt_AscToInteger(szmon);
+		if((mon > 12U) || (mon == 0U))
+		{
+			Printf("Date Month wrong %d(1~12)\r\n", mon);
+			return;
+		}
+		
+		/* Day Command */
+		szday = String_Assort_Word(szNext, &szNext);
+		day = (uint8_t)String_Cnvt_AscToInteger(szday);
+		if((day > 31U) || (day == 0U))
+		{
+			Printf("Date Day wrong %d(1~31)\r\n", day);
+			return;
+		}
+		
+		Write_BlockInfo((uint16_t)year,mon,day,addr, cnt, pBlockInfoA->ulCurrentTotal, block_no - 1U);
+		
+		PRINTF_LOG("Block No.%02d : Info Saved Full(%04d-%02d-%02d %d(ea))\n", block_no, year, mon, day, EMMC_BLOCK_MAX_CNT);
+#endif
+}
+

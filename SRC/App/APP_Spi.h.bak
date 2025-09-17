@@ -1,0 +1,33 @@
+/************************************************ include Start ***********************************************/
+
+/************************************************ Define Start ***********************************************/
+/* SPI MAX Size */
+#define SPI_DATA1_SIZE					 128
+#define SPI_DATA2_SIZE					 44
+
+#define TOTAL_SPI_EVT			 		 0x0003U
+#define SPI_CH2_EVT			 			 0x0001U
+#define SPI_CH4_EVT			 			 0x0002U
+
+/* SPI_PACKET DEFINITION */
+#define	SPI_PKT_SUCCESS	1U
+#define SPI_PKT_FAIL	0U
+
+
+#define SPI_TO_CAN_SEND	    0
+#define SPI_TO_CAN_NOSEND	1
+
+/************************************************ Struct Start ***********************************************/
+
+/************************************************ External Variable Start ***********************************************/
+extern osEventFlagsId_t spi_evtHandle;
+extern uint8_t spi_data_size[2];
+
+
+/************************************************ External Functions Start ***********************************************/
+extern void SPARE_SPI1_Task(void *arg);
+extern void TRM_TO_COM_SPI2_Task(void *arg);
+extern void TRM_TO_COM_SPI4_Task(void *arg);
+
+
+

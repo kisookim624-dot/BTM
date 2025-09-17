@@ -1,0 +1,397 @@
+/************************************************ Include Start ***********************************************/
+#include "main.h"
+#include "Crc.h"
+#include "BSP_Usart.h"
+#include "APP_Usart.h"
+#include "APP_I2c.h"
+#include "MemLib.h"
+#include "CSIN_TYPE.h"
+#include "UsrCmdlnp.h"
+#include "rbuff.h"
+/************************************************ Defines Start ***********************************************/
+#define DEBUG_MPRINTF_SEND_BUF_MAX	8U*1024U
+
+/************************************************ Variable Start ***********************************************/
+eComBridgeMode DBGBridgeMode = DBGToMCU;
+sRingBufParm PrintfTxBuf;
+static uint8_t bufTxPrint[DEBUG_MPRINTF_SEND_BUF_MAX];
+static uint8_t gMprinfDisable = 0u;
+static uint8_t bufTxTmp[384] = {0,};
+PRIVATE CNT32	dbg_cntRx = 0U;
+DATA08 dbg_bufRx[SizeOfDBGRxBuf];
+DATA08 tMode = DEBUG_MODE;
+uint16_t Update_Expire_Timer = 0;
+
+uint8_t gUart1GetBuf[UART1_GET_BUF_MAX]; // dbg_fwdn // uart rx buffer
+sRingBufParm stUart1RxBuf={
+	(uint8_t *)&gUart1GetBuf[0], sizeof(gUart1GetBuf), 0u, 0u, 0u };
+
+/************************************************ Functions Start ***********************************************/
+static uint8_t DBGRevData(uint8_t *ch);
+static void SetDBGBridgeMode(eComBridgeMode mode);
+static eComBridgeMode GetDBGBridgeMode(void);
+static void DBGInitRevData(void);
+static void DBGRevTimeOut(void);
+static void UART_PKT_Verify(uint8_t ch, uint8_t data[], uint8_t size);
+static void DEC_RS422_Data_Create(uint8_t* pVal);
+/************************************************ APP RS-232(Debugging) Control Logic Start ***********************************************/
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : RS232_Task
+|  BRIEF      : RS-232 Task
+|  PARAMETERS : *arg
+|  RETURNS    : None
++----------------------------------------------------------------------------*/
+void RS232_Task(void *arg)
+{
+
+  osStatus_t evt;
+  void 	(*Send)(uint8_t *data, uint32_t size);
+  void 	(*Printf)(const CHAR08 *format, ...);
+  SIZE32	nDBGRxBufSize = (SIZE32)SizeOfDBGRxBuf;
+
+  for(;;)
+  {
+	evt = osEventFlagsWait(dbg_evtHandle, 0x0001U, osFlagsWaitAny, osWaitForever);
+	if((evt & DEBUG_TSK_ON) == DEBUG_TSK_ON)
+	{
+		Send = &Bsp_USART1_Send;
+		Printf = &mprintf;
+
+		while(DBGRevData(&dbg_bufRx[dbg_cntRx])!= 0u)
+		{
+			dbg_cntRx++;
+		}
+
+		if(GetDBGBridgeMode() != DBGToMCU)
+		{
+			if( dbg_bufRx[0] == 0x1BU )
+			{
+				SetDBGBridgeMode(DBGToMCU);
+			}
+			
+			dbg_cntRx = 0u;
+			Memory08_Set(&dbg_bufRx[0], 0, nDBGRxBufSize);
+		}
+		else
+		{
+		    if((Update_Expire_Timer == 0U) && (tMode == UPDATE_MODE))
+			{
+				tMode = DEBUG_MODE;
+			}
+			
+            switch(tMode)
+            {
+                case DEBUG_MODE:
+        			if ((dbg_cntRx > 0U) && (dbg_cntRx < (CNT32)SizeOfDBGRxBuf))
+        			{
+        				if(UsrCmd_Parse_Input(dbg_bufRx, &dbg_cntRx, Send, Printf) == UsrCOMMAND)
+        				{
+        					UsrCmd_Parse_Command(dbg_bufRx, dbg_cntRx, Printf);
+        					dbg_cntRx = 0U;
+        					Memory08_Set(&dbg_bufRx[0], 0, nDBGRxBufSize);
+        				}
+        			}
+                    break;
+            }
+
+		}
+#ifdef RING_BUFF_DISABLE
+		DBGInitRevData();
+#endif
+     }
+  }
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : DEBUG_Callback
+|  BRIEF      : DEBUG_Callback Function
+|  PARAMETERS : *argument
+|  RETURNS    : None
++----------------------------------------------------------------------------*/
+void DEBUG_Callback(void *argument)
+{
+	DBGRevTimeOut();
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : DBGRevTimeOut
+|  BRIEF      : DBGRevTimeOut Function
+|  PARAMETERS : None
+|  RETURNS    : None
++----------------------------------------------------------------------------*/
+void DBGRevTimeOut(void)
+{
+	if(BUF_CalTimeOut(&stUart1RxBuf) == 1u)
+	{
+		osEventFlagsSet(dbg_evtHandle, DEBUG_TSK_ON);
+	}
+}
+
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : SetDBGBridgeMode
+|  BRIEF      : SetDBGBridgeMode Function
+|  PARAMETERS : mode
+|  RETURNS    : None
++----------------------------------------------------------------------------*/
+void SetDBGBridgeMode(eComBridgeMode mode)
+{
+	DBGBridgeMode = mode;
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : GetDBGBridgeMode
+|  BRIEF      : GetDBGBridgeMode Function
+|  PARAMETERS : None
+|  RETURNS    : DBGBridgeMode
++----------------------------------------------------------------------------*/
+eComBridgeMode GetDBGBridgeMode(void)
+{
+	return (DBGBridgeMode);
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : DBGRevData
+|  BRIEF      : DBGRevData Function
+|  PARAMETERS : *ch
+|  RETURNS    : None
++----------------------------------------------------------------------------*/
+uint8_t DBGRevData(uint8_t *ch)
+{
+	return((uint8_t)BUF_GetData(&stUart1RxBuf, ch));
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : DBGInitRevData
+|  BRIEF      : DBGInitRevData Function
+|  PARAMETERS : None
+|  RETURNS    : None
++----------------------------------------------------------------------------*/
+void DBGInitRevData(void)
+{
+	BUF_InitCount(&stUart1RxBuf);
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : mprintf_Init
+|  BRIEF      : 
+|  PARAMETERS : None
+|  RETURNS    : None
++----------------------------------------------------------------------------*/
+void mprintf_Init(void)
+{
+	PrintfTxBuf.DataBufp = (uint8_t*)bufTxPrint;
+	PrintfTxBuf.BufLen = DEBUG_MPRINTF_SEND_BUF_MAX;
+	PrintfTxBuf.WrIdx = 0U;
+	PrintfTxBuf.RdIdx = 0U;
+	PrintfTxBuf.GetTout = 0U;
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : mprintf
+|  BRIEF      : mprintf Function
+|  PARAMETERS : format[], ...
+|  RETURNS    : None
++----------------------------------------------------------------------------*/
+void mprintf(const char format[], ...)
+{
+	uint32_t	idx = 0U , len = 0U, ret = 0U;
+	__va_list	arglist = {0, };
+	
+	if(gMprinfDisable == 0U)
+	{
+		//for test
+		memset(bufTxTmp, 0x00, sizeof(bufTxTmp));
+
+		va_start(arglist, format);
+		vsnprintf((char *)bufTxTmp,sizeof(bufTxTmp), (char *)format, arglist);
+		va_end(arglist);
+
+		len = strlen((const char *)bufTxTmp);
+		if( len != 0U )
+		{
+#ifdef RING_BUFF_DISABLE
+			if(PrintfTxBuf.WrCnt >= 4096U)
+			{
+				BUF_InitCount(&PrintfTxBuf);
+			}
+#endif
+			for( idx = 0 ; idx <  len; idx++ )
+			{
+				uint8_t tmpAscii = (uint8_t)'\n';
+
+				if( bufTxTmp[idx] == tmpAscii )
+				{
+					tmpAscii = (uint8_t)'\r';
+					ret = BUF_SetData(&PrintfTxBuf,tmpAscii,0);
+					if(ret == 0U)
+					{
+						break;
+					}
+				}
+				
+				ret = BUF_SetData(&PrintfTxBuf,bufTxTmp[idx],0);
+				if(ret == 0U){
+					break;
+				}
+				
+			}
+			
+			if(bufReady == 0U)
+			{
+				/* Enable TX interrupt */
+				__HAL_UART_ENABLE_IT(&huart1,UART_IT_TXE);
+			}
+		}
+	}
+}
+/************************************************ APP RS-422 Control Logic Start ***********************************************/
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : DEC_RS422_Task
+|  BRIEF      : DEC RS-422 Tx Function(UART4)
+|  PARAMETERS : *arg
+|  RETURNS    : None
+|  NOTES	  : DEC Tx RS-422 Function
++----------------------------------------------------------------------------*/
+void DEC_RS422_Task(void *arg)
+{
+	UNUSED(arg);
+	uint8_t dec_rs422_buf[256] = {0,};
+	osStatus_t evt;
+	rbuf_init(&dec_rs422_rbuf);
+	
+	osDelay(RTX_DELAY(200U));
+	
+	for(;;)
+	{
+		evt = osEventFlagsWait(rs422_evtHandle, RS422_DEC_TX_TSK_ON, osFlagsWaitAny, osWaitForever);
+
+		if(EVENT_CHECK(evt, RS422_DEC_TX_TSK_ON))
+		{
+			while(rbuf_isin(&dec_rs422_rbuf))
+			{
+				memset(dec_rs422_buf, 0U, DEC_RS422_TX_SIZE);				
+				/* Ring Buffer Data Get */
+				rbuf_get(&dec_rs422_rbuf, dec_rs422_buf, DEC_RS422_TX_SIZE);
+				
+				/* COM -> DEC RS-422 Tx Data Create */
+				DEC_RS422_Data_Create(dec_rs422_buf);
+				/* BSP UART Data Send */
+				BSP_USART_SendData(&huart4, dec_rs422_buf, DEC_RS422_TX_SIZE);
+				
+				HEXA_VIEW_RS422_TX(dec_rs422_buf, DEC_RS422_TX_SIZE, 8);
+			}
+		}		
+	}
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : SPARE_RS422_Task
+|  BRIEF      : Spare RS-422 Function(UART8)
+|  PARAMETERS : *arg
+|  RETURNS    : None
+|  NOTES	  : DEC Tx RS-422 Function
++----------------------------------------------------------------------------*/
+void SPARE_RS422_Task(void *arg)
+{
+/* 보드 내, RS-422 Spare 통신 부분 소자들이 없는 관계로 테스크만 생성 */
+#if 1
+	UNUSED(arg);
+	for(;;)
+	{
+		osDelay(RTX_DELAY(500U));
+	}
+#else
+	osStatus_t evt;
+	uint8_t spare_rs422_buf[256] = {0,};
+	rbuf_init(&spare_rs422_rbuf);
+	
+	UNUSED(arg);
+	osDelay(RTX_DELAY(200U));
+	
+	for(;;)
+	{
+		evt = osEventFlagsWait(rs422_evtHandle, RS422_SPARE_RX_TSK_ON, osFlagsWaitAny, osWaitForever);
+		if(EVENT_CHECK(evt, RS422_SPARE_RX_TSK_ON))
+		{
+			while(rbuf_isin(&spare_rs422_rbuf))
+			{
+				memset(spare_rs422_buf, 0U, SPARE_RS422_RX_SIZE);				
+				/* Ring Buffer Data Get */
+				rbuf_get(&spare_rs422_rbuf, spare_rs422_buf, SPARE_RS422_RX_SIZE);
+				
+				/* UART Rx Packet Verfiy */
+				UART_PKT_Verify(APP_UART_CH4, spare_rs422_buf, SPARE_RS422_RX_SIZE);
+				
+				/* LED Control */
+	 	        I2C_Led_Toggle_Proc(I2C_LOC2, I2C_RS422_RX1);	
+			}
+		}
+	}
+#endif	
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : UART_PKT_Verify
+|  BRIEF      : UART Packet Verify Function
+|  PARAMETERS : ch, data[], size
+|  RETURNS    : None
++----------------------------------------------------------------------------*/
+void UART_PKT_Verify(uint8_t ch, uint8_t data[], uint8_t size)
+{
+	static uint8_t prev_seq[UART_MAX_CHANNEL] = {0,};
+	uint32_t cal_crc32, rcv_crc32 = 0;
+	
+	prev_seq[ch]++;
+
+	/* 시퀀스 검사 */
+	if(prev_seq[ch] != data[0])
+	{	
+		PRINTF_RS_422_DBG("[UART CH%d RX] prev seq = %d but current seq = %d\n\n", (ch == 0) ? 4 : 8, prev_seq[ch], data[0]);
+		prev_seq[ch] = data[0];
+	}
+	/* CRC 검사 */
+	else
+	{		
+		memcpy(&rcv_crc32, &data[size - 4U], 4U);
+		cal_crc32 = CalculateCRC32(&data[0], (size - 4U));
+		cal_crc32 = BYTE_Reverse32(cal_crc32);
+		
+		if(rcv_crc32 != cal_crc32)	/* CRC 일치하지 않을경우.. */
+		{
+			PRINTF_RS_422_DBG("[UART CH%d RX] Cal = %d Recv = %d\n", (ch == 0) ? 4 : 8, cal_crc32, rcv_crc32);
+		}
+		else
+		{
+		}
+	}
+	/* UART RX Data Debugging */
+	HEXA_VIEW_RS422_RX(data, DEC_RS422_RX_SIZE, 8);
+}
+/*---------------------------------------------------------------------------
+|  FUNCTIONS  : DEC_RS422_Data_Create
+|  BRIEF      : BTM COM -> FPGA(DEC) Data Create Function
+|  PARAMETERS : *pVal
+|  RETURNS    : None
++----------------------------------------------------------------------------*/
+void DEC_RS422_Data_Create(uint8_t* pVal)
+{
+	uint8_t idx = 0;
+	uint32_t crc32_Val = 0;
+	uint8_t mode_flag = 0;
+	
+	/* Sequence Inc */
+	(*(pVal+0))++;
+	if((*(pVal+0)) == 255) *(pVal+0) = 1;
+
+	/* ATP 장치로 부터 수신되는 Mode 설정, Tx Enable 신호를 RS-422 통신에 맞게 데이터 가공.. */
+	if((*(pVal + 1) & BALISE_ACTIVE) == BALISE_ACTIVE)
+	{
+		mode_flag |= 0x01;
+	}
+	if((*(pVal + 1) & BALISE_TPC_ON) == BALISE_TPC_ON)
+	{
+		mode_flag |= 0x10;
+	}
+	
+	*(pVal + 1) = mode_flag;
+	
+	/* CRC Cal */
+	crc32_Val = CalculateCRC32(pVal, DEC_RS422_TX_SIZE - 4U);
+
+	*(pVal + (DEC_RS422_TX_SIZE - 4U)) = (crc32_Val & 0xFF000000) >> 24;
+	*(pVal + (DEC_RS422_TX_SIZE - 3U)) = (crc32_Val & 0xFF0000) >> 16;
+	*(pVal + (DEC_RS422_TX_SIZE - 2U)) = (crc32_Val & 0xFF00) >> 8;
+	*(pVal + (DEC_RS422_TX_SIZE - 1U)) =  crc32_Val & 0xFF;	
+}
+
